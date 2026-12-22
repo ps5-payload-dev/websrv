@@ -24,6 +24,7 @@ along with this program; see the file COPYING. If not, see
 #include <errno.h>
 #include <libgen.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -539,8 +540,23 @@ install_launcher(void) {
 }
 
 
+/* Installing can make the system rescan every app, which takes longer than
+   launchers wait for the port to open. */
+static void*
+install_launcher_thread(void* arg) {
+  (void)arg;
+
+  if(!sceAppInstUtilInitialize()) {
+    install_launcher();
+  }
+
+  return 0;
+}
+
+
 __attribute__((constructor)) static void
 sys_init(void) {
+  pthread_t install_thread;
   pid_t pid;
   int err;
 
@@ -569,8 +585,8 @@ sys_init(void) {
 
   kernel_set_ucred_authid(-1, 0x4801000000000013L);
 
-  if(!sceAppInstUtilInitialize()) {
-    install_launcher();
+  if(!pthread_create(&install_thread, 0, install_launcher_thread, 0)) {
+    pthread_detach(install_thread);
   }
 
   sys_notify_address("Serving HTTP on", 8080);
