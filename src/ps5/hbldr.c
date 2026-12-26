@@ -74,6 +74,11 @@ typedef struct app_launch_ctx {
   uint32_t check_flag;
 } app_launch_ctx_t;
 
+typedef struct app_launch_args {
+  app_launch_ctx_t ctx;
+  char** argv;
+} app_launch_args_t;
+
 
 int sceUserServiceInitialize(void*);
 int sceUserServiceGetForegroundUser(uint32_t *user_id);
@@ -205,15 +210,11 @@ find_pid(const char* name) {
  *
  **/
 static void*
-bigapp_launch_thread(void* arg) {
-  char** argv = (char**)arg;
-  app_launch_ctx_t ctx = {0};
+bigapp_launch_thread(void* args) {
+  app_launch_args_t* launch = (app_launch_args_t*)args;
 
-  if(sceUserServiceGetForegroundUser(&ctx.user_id)) {
-    return 0;
-  }
-
-  sceSystemServiceLaunchApp("FAKE00000", argv, &ctx);
+  sceSystemServiceLaunchApp("FAKE00000", launch->argv, &launch->ctx);
+  free(launch);
 
   return 0;
 }
@@ -223,50 +224,61 @@ bigapp_launch_thread(void* arg) {
  *
  **/
 static pid_t
-bigapp_launch(char** argv) {
-  struct kevent evt = {0};
+bigapp_launch(uint32_t user_id, char** argv) {
+  app_launch_args_t* launch;
+  pthread_t trd;
   pid_t parent = -1;
   pid_t child = -1;
-  pthread_t trd;
-  int kq = -1;
 
   if((parent=find_pid("SceSysCore.elf")) < 0) {
     perror("findpid");
     return -1;
   }
 
-  if((kq=kqueue()) < 0) {
-    perror("kqueue");
+  if(!(launch=calloc(1, sizeof(*launch)))) {
+    perror("calloc");
+    return -1;
+  }
+  launch->ctx.user_id = user_id;
+  launch->argv = argv;
+
+  if(pt_attach(parent) < 0) {
+    perror("pt_attach");
+    free(launch);
     return -1;
   }
 
-  EV_SET(&evt, parent, EVFILT_PROC, EV_ADD | EV_ENABLE | EV_CLEAR,
-	 NOTE_FORK | NOTE_EXEC | NOTE_TRACK, 0, 0);
-  if(kevent(kq, &evt, 1, 0, 0, 0) < 0) {
-    perror("kevent");
-    close(kq);
+  if(pt_follow_fork(parent) < 0) {
+    perror("pt_follow_fork");
+    pt_detach(parent, 0);
+    free(launch);
     return -1;
   }
 
-  pthread_create(&trd, 0, &bigapp_launch_thread, (void*)argv);
+  if(pt_continue(parent, SIGCONT) < 0) {
+    perror("pt_continue");
+    pt_detach(parent, 0);
+    free(launch);
+    return -1;
+  }
+
+  if(pthread_create(&trd, 0, &bigapp_launch_thread, launch)) {
+    perror("pthread_create");
+    pt_detach(parent, 0);
+    free(launch);
+    return -1;
+  }
   pthread_detach(trd);
 
-  if(kevent(kq, 0, 0, &evt, 1, 0) < 0) {
-    perror("kevent");
-    close(kq);
+  if((child=pt_await_child(parent)) < 0) {
+    perror("pt_await_child");
+    pt_detach(parent, 0);
     return -1;
   }
 
-  close(kq);
-
-  if(!(evt.fflags & NOTE_CHILD)) {
-    return -1;
-  }
-
-  child = evt.ident;
-
-  if(pt_attach(child)) {
-    perror("pt_attach");
+  if(pt_detach(parent, 0) < 0) {
+    perror("pt_detach");
+    pt_detach(child, SIGKILL);
     return -1;
   }
 
@@ -326,6 +338,23 @@ bigapp_set_argv0(pid_t pid, const char* argv0) {
 }
 
 
+/* Run a stopped process until addr, then restore the original instruction. */
+static int
+bigapp_break_at(pid_t pid, intptr_t addr) {
+  uint8_t int3instr = 0xcc;
+  uint8_t orginstr;
+
+  if(kernel_mprotect(pid, addr, PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC) ||
+     pt_copyout(pid, addr, &orginstr, sizeof(orginstr)) ||
+     pt_copyin(pid, &int3instr, addr, sizeof(int3instr)) ||
+     pt_continue(pid, SIGCONT) || waitpid(pid, 0, 0) == -1 ||
+     pt_copyin(pid, &orginstr, addr, sizeof(orginstr))) {
+    return -1;
+  }
+  return 0;
+}
+
+
 /**
  *
  **/
@@ -337,9 +366,25 @@ bigapp_replace(pid_t pid, uint8_t* elf, const char* progname, int stdio,
   uint8_t orginstr;
 
   // Let the kernel assign process parameters accessed via sceKernelGetProcParam()
-  if(pt_syscall(pid, 599)) {
-    puts("sys_dynlib_process_needed_and_relocate failed");
-    //return -1;
+  if(kernel_get_fw_version() < 0x14000000) {
+    if(pt_syscall(pid, 599)) {
+      puts("sys_dynlib_process_needed_and_relocate failed");
+      //return -1;
+    }
+  } else {
+    intptr_t entry;
+
+    if(!(entry=kernel_dynlib_entry_addr(pid, 1))) {
+      entry = kernel_dynlib_entry_addr(pid, 0x2001);
+    }
+    if(!entry) {
+      puts("kernel_dynlib_entry_addr failed");
+      return -1;
+    }
+    if(bigapp_break_at(pid, entry + 15)) {
+      puts("sys_dynlib_process_needed_and_relocate failed");
+      return -1;
+    }
   }
 
   // Allow libc to allocate arbitrary amount of memory.
@@ -349,7 +394,7 @@ bigapp_replace(pid_t pid, uint8_t* elf, const char* progname, int stdio,
     puts("kernel_dynlib_entry_addr failed");
     return -1;
   }
-  brkpoint += 58;// offset to invocation of main()
+  brkpoint += kernel_get_fw_version() < 0x14000000 ? 58 : 63; // call to main()
 
   if(kernel_mprotect(pid, brkpoint, PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC)) {
     puts("kernel_mprotect failed");
@@ -391,7 +436,10 @@ bigapp_replace(pid_t pid, uint8_t* elf, const char* progname, int stdio,
   // relative paths using open, mkdir, etc. TODO: On older firmwares, this
   // causes a kernel panic when the bigapp is restarted. Figure out what
   // firmwares this issue affect, and how to address it.
-  if(kernel_get_fw_version() > 0x10000000) {
+  // On 14.xx the pt_syscall injection returns EINVAL and is not needed here:
+  // the big app process already receives its full direct-memory budget.
+  if(kernel_get_fw_version() > 0x10000000 &&
+     kernel_get_fw_version() < 0x14000000) {
     pt_syscall(pid, 0x23b, 0);
   }
 
@@ -409,6 +457,7 @@ hbldr_launch(const char*cwd, const char* path, int stdio, char** argv,
 	     char** envp) {
   char buf[PATH_MAX];
   uint8_t* elf;
+  uint32_t user_id;
   int app_id;
   pid_t pid;
 
@@ -421,6 +470,11 @@ hbldr_launch(const char*cwd, const char* path, int stdio, char** argv,
       perror("fakeapp_create_if_missing");
       return -1;
     }
+  }
+
+  if(sceUserServiceGetForegroundUser(&user_id)) {
+    perror("sceUserServiceGetForegroundUser");
+    return -1;
   }
 
   if((app_id=sceSystemServiceGetAppIdOfRunningBigApp()) > 0) {
@@ -445,7 +499,7 @@ hbldr_launch(const char*cwd, const char* path, int stdio, char** argv,
     return -1;
   }
 
-  if((pid=bigapp_launch(argv)) < 0) {
+  if((pid=bigapp_launch(user_id, argv)) < 0) {
     return -1;
   }
 
