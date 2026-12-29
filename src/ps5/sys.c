@@ -515,7 +515,7 @@ install_launcher(void) {
   if(!stat("/user/appmeta/FAKE00000/param.json", &st)) {
     return 0;
   }
-  if(!stat("/user/app/FAKE00000/param.json", &st)) {
+  if(!stat("/user/app/FAKE00000/sce_sys/param.json", &st)) {
     return 0;
   }
 
